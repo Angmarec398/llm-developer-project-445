@@ -6,8 +6,9 @@
 
 Claims токена (sub, role, scope) определяют allowlist сессии
 (app.permissions): барьер 1 фильтрует инструменты при сборке агентов,
-барьер 2 (admit) допускает каждый вызов инструмента. Клиент PDP
-(app.pep) и guard_state добавятся на шагах политик и guardrail.
+барьер 2 (admit) допускает каждый вызов инструмента. Клиент PDP (app.pep)
+и guard_state сессии подключены: guard_state обновляет оркестратор каждый ход,
+pep читает его как guard_ok для политики.
 """
 from __future__ import annotations
 
@@ -34,7 +35,8 @@ class Session:
     trace_id: str = ""                           # сквозной id текущего хода
     planner: object | None = None                # собирается лениво на первом ходе
     pending_card: object | None = None           # живая карточка подтверждения
-    pep: object | None = None    
+    pep: object | None = None 
+    guard_state: dict | None = None            # вердикт guardrail на ход: {"ok": bool}
     session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex[:8]}")
 
     def note(self, tool: str) -> None:
@@ -82,8 +84,8 @@ def pep_of(session: Session) -> Pep:
     """Клиент PDP сессии: заводится при первом обращении, дальше отдаётся тот же.
 
     Её вызывают оркестратор (путь карточки) и smoke-проверки группы 3.
-    guard_state появится на шаге guardrail: Pep держит ссылку на словарь,
-    вердикт поедет в политику как context.input.guard_ok.
+    guard_state сессии Pep получает ссылку один раз: оркестратор обновляет 
+    тот же словарь каждый ход, вердикт едет в политику как context.input.guard_ok.
     """
     if session.pep is None:
         session.pep = Pep(

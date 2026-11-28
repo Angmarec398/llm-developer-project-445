@@ -7,9 +7,10 @@ Allow — шаг разрешён, Deny — отказ с машинной пр�
 проверенного JWT сессии и передаются PDP вместе с данными вызова.
 
 Fail-closed: недоступный PDP — Decision(False, "pdp_unavailable"),
-действия закрываются. guard_state (этап guardrail) пока None: проверка
-не подключена, guard_ok=True; появится — вердикт guardrail поедет
-в политику как context.input.guard_ok.
+действия закрываются. guard_state сессии (словарь {"ok": bool}) оркестратор
+обновляет каждый ход проверками guardrail: вердикт едет в политику как
+context.input.guard_ok; None — проверка не подключена, guard_ok=True.
+
 """
 from __future__ import annotations
 

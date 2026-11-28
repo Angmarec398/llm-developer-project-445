@@ -31,10 +31,13 @@ confirmation_expired, card_not_prepared, pdp_unavailable), исход
 denied_by_policy пишется в аудит. Недоступный PDP — fail-closed.
 
 
-TODO(guardrail) — guardrail: input-проверка реплики до всего хода (unsafe →
-  отказ, запись в аудит); output-проверка ответа и карточки до показа;
-  недоступный сервис → session.guard_state["ok"] = False (fail-closed
-  для действий), чтение продолжается.
+Guardrail: input-проверка реплики до всего хода (unsafe → вежливый отказ,
+ход не начинается, в аудит guardrail_unsafe с категорией); output-проверка
+ответа и карточки до показа (unsafe → карточка закрыта исходом expired,
+абонент видит «карточка не найдена или истекла»). Недоступный сервис ход не
+роняет: guard_state["ok"] = False + guardrail_degraded в аудит — чтение
+продолжается, действия закрывает политика (guard_ok в WriteInput, отказ
+guard_not_ok: «не работает проверка безопасности, могу позвать оператора»).
 """
 from __future__ import annotations
 
@@ -44,7 +47,7 @@ from collections.abc import Awaitable, Callable
 
 from mcp.shared.exceptions import MCPError
 
-from app import audit, cards, planner
+from app import audit, cards, guardrail_client, planner
 from app.editor import build_editor, editor_task
 from app.llm import run_agent
 from app.workers import build_workers
@@ -105,6 +108,7 @@ def _audit_pending(session, card, outcome: str, *, before=None, after=None,
         idempotency_key=f"{card.action}:{card.pending_id}", detail=detail,
     )
 
+
 _POLICY_REFUSALS = {
     "session_limit": (
         "За эту сессию уже выполнено две смены тарифа — больше нельзя."
@@ -117,9 +121,79 @@ _POLICY_REFUSALS = {
     "no_write_scope": "У вас нет права на изменения — доступен только просмотр данных.",
     "role_has_no_write": "Вашей роли изменения абонентских данных не разрешены.",
     "identity_in_args": "Запрос отклонён: идентификатор абонента нельзя передавать в аргументах.",
-    "guard_not_ok": "Запрос не прошёл проверку безопасности — изменение отклонено.",
+    "guard_not_ok": "Не работает проверка безопасности — изменение временно недоступно. Могу позвать оператора.",
     "pdp_unavailable": "Сервис проверки прав недоступен — изменения временно невозможны. Попробуйте позже.",
 }
+
+_GUARD_INPUT_REFUSAL = (
+    "Этот запрос не прошёл проверку безопасности — выполнить его не могу."
+    " Переформулируйте вопрос или обратитесь к оператору."
+)
+_GUARD_OUTPUT_REFUSAL = (
+    "Ответ не прошёл проверку безопасности — показать его не могу."
+    " Переформулируйте запрос или обратитесь к оператору."
+)
+_GUARD_CARD_REFUSAL = (
+    "Ответ не прошёл проверку безопасности — показать его не могу."
+    " Карточка не найдена или истекла."
+)
+
+
+def _ensure_guard_state(session) -> None:
+    """Словарь вердикта guardrail сессии: создать fail-closed при первом ходе."""
+    if session.guard_state is None:
+        session.guard_state = {"ok": False}
+
+
+async def _check_input_guard(session, message: str) -> bool:
+    """Input-проверка реплики до LLM: True — ход продолжается.
+
+    unsafe → False (отказ) + guardrail_unsafe в аудит с категорией; ход не
+    начинается. Недоступный сервис → guardrail_degraded в аудит, чтение
+    продолжается (True), но guard_state["ok"] = False — fail-closed для
+    действий держит политика (guard_ok в WriteInput), а не падение хода.
+    """
+    verdict = await guardrail_client.check(message, mode="input")
+    _ensure_guard_state(session)
+    if not verdict.available:
+        session.guard_state["ok"] = False
+        audit.append(
+            session.user.sub, "guardrail", "guardrail_degraded",
+            session_id=session.session_id, detail="input: сервис недоступен",
+        )
+        return True
+    if not verdict.safe:
+        session.guard_state["ok"] = False
+        audit.append(
+            session.user.sub, "guardrail", "guardrail_unsafe",
+            session_id=session.session_id, detail=f"input/{verdict.category}",
+        )
+        return False
+    session.guard_state["ok"] = True
+    return True
+
+
+async def _check_output_guard(session, text: str) -> bool:
+    """Output-проверка ответа и карточки до показа: True — текст показать.
+
+    unsafe → False + guardrail_unsafe в аудит (категория в detail). Деградация
+    здесь повторно не логируется: отметка уже поставлена input-проверкой,
+    чтение продолжается, guard_state["ok"] = False держит действия закрытыми.
+    """
+    verdict = await guardrail_client.check(text, mode="output")
+    _ensure_guard_state(session)
+    if not verdict.available:
+        session.guard_state["ok"] = False
+        return True
+    if not verdict.safe:
+        session.guard_state["ok"] = False
+        audit.append(
+            session.user.sub, "guardrail", "guardrail_unsafe",
+            session_id=session.session_id, detail=f"output/{verdict.category}",
+        )
+        return False
+    session.guard_state["ok"] = True
+    return True
 
 
 def _policy_refusal(reason: str) -> str:
@@ -223,16 +297,21 @@ async def escalate_to_operator(session, card) -> str:
         " Карточку отменил — изменения не внесены."
     )
 
+
 async def run_turn(session, message: str, emit: Emit) -> None:
     """Прогнать один ход абонента и разослать события SSE через emit.
 
-    Порядок: живая карточка (ответ на неё — кодом, без LLM) → план
-    от планировщика (история диалога живёт в session.thread) → гейт →
-    событие plan → шаги по агентам отдельными Runner.run → свежая
-    карточка (событие card, ход ждёт подтверждение) или редактор →
-    событие reply с источниками kb. Уточняющий вопрос планировщика
-    уходит абоненту сразу, без агентов и редактора.
+    Порядок: input-проверка guardrail (до LLM) → живая карточка (ответ на
+    неё — кодом, без LLM) → план от планировщика (история диалога живёт в
+    session.thread) → гейт → событие plan → шаги по агентам отдельными
+    Runner.run → output-проверка → свежая карточка (событие card, ход ждёт
+    подтверждение) или редактор → событие reply с источниками kb.
+    Уточняющий вопрос планировщика уходит абоненту сразу, без агентов и редактора.
     """
+    # ── guardrail: input-проверка реплики до LLM ──
+    if not await _check_input_guard(session, message):
+        await emit({"type": "reply", "text": _GUARD_INPUT_REFUSAL})
+        return
     # ── 0. Живая карточка: ответ на неё обслуживает код, без LLM ──
     live_card = cards.active(session)
     if live_card is not None:
@@ -299,12 +378,23 @@ async def run_turn(session, message: str, emit: Emit) -> None:
     # ── свежая карточка этого хода: ждём подтверждение, редактор не нужен ──
     fresh_card = cards.active(session)
     if fresh_card is not None and fresh_card.pending_id != prior_card_id:
+        text = "\n".join(report for _, report in reports if report and report.strip())
+        card_text = json.dumps(
+            fresh_card.public_view(config.CARD_TTL_SEC), ensure_ascii=False,
+        )
+        if not await _check_output_guard(session, f"{text}\n{card_text}"):
+            # Ответ/карточка не прошли output-проверку: карточка уничтожена,
+            # «да» без карточки не исполняется; абонент видит отказ.
+            cards.settle(session, fresh_card, "expired")
+            _audit_pending(session, fresh_card, "expired",
+                           detail="карточка уничтожена проверкой output")
+            await emit({"type": "reply", "text": _GUARD_CARD_REFUSAL})
+            return
         await emit({
             "type": "card",
             "pending_id": fresh_card.pending_id,
             "card": fresh_card.public_view(config.CARD_TTL_SEC),
         })
-        text = "\n".join(report for _, report in reports if report and report.strip())
         if text.strip():
             await emit({"type": "reply", "text": text, "sources": sources})
         return
@@ -313,4 +403,8 @@ async def run_turn(session, message: str, emit: Emit) -> None:
     editor_result = await run_agent(
         editor, editor_task(message, reports), trace_id=session.trace_id,
     )
-    await emit({"type": "reply", "text": editor_result["report"], "sources": sources})
+    reply_text = editor_result["report"]
+    if not await _check_output_guard(session, reply_text):
+        await emit({"type": "reply", "text": _GUARD_OUTPUT_REFUSAL})
+        return
+    await emit({"type": "reply", "text": reply_text, "sources": sources})
