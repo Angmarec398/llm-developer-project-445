@@ -121,7 +121,6 @@ async def execute_pending(session, card) -> str:
         result = await session.pool.call(
             "actions", "execute_action",
             {
-                "sub": session.user.sub,
                 "action": card.action,
                 "details_json": json.dumps(card.details, ensure_ascii=False),
                 "pending_id": card.pending_id,
@@ -165,7 +164,6 @@ async def escalate_to_operator(session, card) -> str:
         result = await session.pool.call(
             "actions", "create_ticket",
             {
-                "sub": session.user.sub,
                 "subject": "Просьба связаться с оператором",
                 "note": f"Абонент попросил оператора по карточке {card.pending_id} ({card.action}).",
             },
@@ -234,9 +232,12 @@ async def run_turn(session, message: str, emit: Emit) -> None:
         if worker is None:
             continue
         task = step.task
-        if step.action:
+        if step.action and session.allowlist.write_ops:
             # Императив из текста задачи весомее инструкций для слабых
             # локальных моделей: без вызова prepare_* карточки не будет.
+            # Пользователю без права записи императив не адресован: барьер 1
+            # скрыл prepare_*, агент действий собран на readonly-промпте
+            # и сам откажет.
             task += (
                 "\n\nДействуй строго так: СНАЧАЛА вызови нужный prepare_* (смена тарифа — "
                 "prepare_tariff_change, услуга — prepare_toggle_service, контакты — "

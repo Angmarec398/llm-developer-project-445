@@ -23,7 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from app import cards, orchestrator, sessions
+from app import cards, orchestrator, sessions, permissions
 from core import config
 
 
@@ -64,7 +64,7 @@ async def health() -> dict:
 
 @app.post("/api/session")
 async def open_session(request: SessionRequest) -> JSONResponse:
-    """Открыть сессию чата и вернуть видимые инструменты её MCP-пула."""
+    """Открыть сессию чата и вернуть инструменты, видимые ей после барьера 1."""
     try:
         session = await sessions.open_session(request.user)
     except KeyError:
@@ -76,8 +76,9 @@ async def open_session(request: SessionRequest) -> JSONResponse:
         "session_id": session.session_id,
         "name": session.user.name,
         "role": session.user.role,
-        "visible_tools": session.pool.tool_names(),
+        "visible_tools": permissions.visible_tools(session.allowlist, session.pool.tool_names()),
     })
+
 
 
 @app.post("/api/chat")

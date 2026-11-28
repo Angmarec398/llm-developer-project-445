@@ -4,17 +4,17 @@
 доверенный клиент — выпускает у издателя токены для всех MCP-серверов
 (по одному на resource, RFC 8707) и держит открытые соединения.
 
-Готово — в контрактах меняется одна строка (resource_keys), в правах вы ДОПОЛНИТЕ Session полями
-claims / allowlist / pep / guard_state: claims токена определяют allowlist
-(app.permissions), pep — клиент PDP (app.pep, лениво), guard_state —
-verdikt guardrail хода. Там же функция pep_of(session) — отдаёт PEP
-сессии, создавая его при первом обращении (её зовёт оркестратор и smoke).
+Claims токена (sub, role, scope) определяют allowlist сессии
+(app.permissions): барьер 1 фильтрует инструменты при сборке агентов,
+барьер 2 (admit) допускает каждый вызов инструмента. Клиент PDP
+(app.pep) и guard_state добавятся на шагах политик и guardrail.
 """
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
 
+from app.permissions import Allowlist, allowlist_from_claims
 from core import config, db
 from core.mcpclient import McpPool
 from core.tokens import Tokens
@@ -26,6 +26,8 @@ class Session:
     user: config.User
     tokens: Tokens
     pool: McpPool
+    claims: dict                                  # claims токена — основа allowlist
+    allowlist: Allowlist                          # права сессии: два барьера
     thread: list = field(default_factory=list)   # история планировщика
     trace: list[str] = field(default_factory=list)
     trace_id: str = ""                           # сквозной id текущего хода
@@ -34,6 +36,7 @@ class Session:
     session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex[:8]}")
 
     def note(self, tool: str) -> None:
+        """Отметить обращение к инструменту в трейсе сессии."""
         self.trace.append(tool)
 
 
@@ -41,18 +44,26 @@ SESSIONS: dict[str, Session] = {}
 
 
 async def open_session(login: str) -> Session:
+    """Открыть сессию: токены и соединения MCP, allowlist из claims.
+
+    Сессия подключается и к action-MCP: без запущенного make actions
+    open_session не откроется.
+    """
     user = config.USERS.get(login)
     if user is None:
         raise KeyError(f"неизвестный пользователь: {login}")
 
     tokens = Tokens(login)
-    # С этого шага сессия подключается и к action-MCP: без запущенного
-    # make actions open_session не откроется.
     pool = McpPool(tokens, resource_keys=("crm", "billing", "kb", "actions"))
-
     await pool.connect()
 
-    session = Session(login=login, user=user, tokens=tokens, pool=pool)
+    # Claims у токенов сессии одинаковы (различие — только aud), поэтому
+    # allowlist собирается один раз из токена любого ресурса.
+    claims = await tokens.claims("crm")
+    session = Session(
+        login=login, user=user, tokens=tokens, pool=pool,
+        claims=claims, allowlist=allowlist_from_claims(claims),
+    )
     db.execute(
         "insert into sessions(session_id, login, sub) values (%s, %s, %s)",
         (session.session_id, login, user.sub),
@@ -62,4 +73,5 @@ async def open_session(login: str) -> Session:
 
 
 def get(session_id: str) -> Session | None:
+    """Сессия по идентификатору или None."""
     return SESSIONS.get(session_id)
