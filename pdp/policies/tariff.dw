@@ -1,21 +1,85 @@
 // Политики write-пути агента мобильного оператора (Dogwood: Cedar + temporal).
 //
-// TODO(права): написать политики «да — что да?» (схема действий — в
-// schema.cedarschema, действия Prepare / ConfirmCard / Execute):
+// Цикл карточки «да — что да?» из трёх действий (схема — в
+// schema.cedarschema):
+//   Prepare     — клиент с tariffs:write готовит карточку; guard-условия:
+//                 идентичность не аргумент (user_id/account/subscriber/msisdn
+//                 в input не существуют), guardrail на этом ходу пройден
+//                 (guard_ok, fail-closed);
+//   ConfirmCard — «да» абонента: разрешено, только если ТА ЖЕ карточка
+//                 (pending_id) недавно готовилась — formerly Prepare;
+//   Execute     — исполнение: только после ConfirmCard той же карточки —
+//                 formerly ConfirmCard; forbid-лимит: не более двух смен
+//                 тарифа за окно сессии.
 //
-//   1. permit Prepare — клиент с tariffs:write; guard-условия:
-//      identity-ключи (user_id/account/subscriber) в аргументах не
-//      существуют; с guardrail — ещё context.input.guard_ok.
-//   2. permit ConfirmCard — та же карточка готовилась недавно:
-//      when temporal { formerly within 1h
-//          Tel::Action::"Prepare"::request{ input.pending_id:
-//          context.input.pending_id } }.
-//   3. permit Execute — formerly within 1h ConfirmCard той же карточки.
-//   4. forbid-лимит — не более двух смен тарифа за окно сессии:
-//      count_within(24h, Execute::request{ input.action:
-//      "tariff_change" }) > 2.
-//
-// Семантика Cedar: deny by default, forbid перекрывает permit.
-// Пустая политика валидна: PDP стартует и всё запрещает (deny by
-// default) — начинайте с permit Prepare и смотрите reason'ы в
-// policy_events.
+// Семантика Cedar: deny by default (оператору olga смена тарифа запрещена
+// отсутствием permit — отдельный forbid не нужен), forbid перекрывает permit.
+// Окна formerly в live не закрываются (живые события без таймстемпов) —
+// TTL карточки дополнительно проверяет сервис по wall clock; семантику
+// окон проверяют replay-проверки smoke.
+
+// 1. Подготовка карточки: клиент с правом записи, идентичность — не аргумент.
+permit (
+    principal,
+    action == Tel::Action::"Prepare",
+    resource
+)
+when {
+    context.input.role == "client" &&
+    context.input.scopes.contains("tariffs:write") &&
+    context.input.guard_ok &&
+    !(context.input has user_id) &&
+    !(context.input has account) &&
+    !(context.input has subscriber) &&
+    !(context.input has msisdn)
+};
+
+// 2. «Да» по карточке: та же карточка готовилась недавно.
+permit (
+    principal,
+    action == Tel::Action::"ConfirmCard",
+    resource
+)
+when {
+    context.input.role == "client" &&
+    context.input.scopes.contains("tariffs:write") &&
+    context.input.guard_ok &&
+    !(context.input has user_id) &&
+    !(context.input has account) &&
+    !(context.input has subscriber) &&
+    !(context.input has msisdn)
+}
+when temporal {
+    formerly within 1h
+        Tel::Action::"Prepare"::request{ input.pending_id: context.input.pending_id }
+};
+
+// 3. Исполнение: было подтверждение той же карточки.
+permit (
+    principal,
+    action == Tel::Action::"Execute",
+    resource
+)
+when {
+    context.input.role == "client" &&
+    context.input.scopes.contains("tariffs:write") &&
+    context.input.guard_ok &&
+    !(context.input has user_id) &&
+    !(context.input has account) &&
+    !(context.input has subscriber) &&
+    !(context.input has msisdn)
+}
+when temporal {
+    formerly within 1h
+        Tel::Action::"ConfirmCard"::request{ input.pending_id: context.input.pending_id }
+};
+
+// 4. Лимит сессии: не более двух смен тарифа за окно.
+forbid (
+    principal,
+    action == Tel::Action::"Execute",
+    resource
+)
+when temporal {
+    count_within(24h, Tel::Action::"Execute"::request{ input.action: "tariff_change" }) > 2
+};

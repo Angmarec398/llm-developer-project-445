@@ -32,7 +32,7 @@ from mcp.shared.exceptions import MCPError
 from psycopg.types.json import Jsonb
 
 from app import audit, cards, permissions
-from app.sessions import Session
+from app.sessions import Session, pep_of
 from core import config, db
 
 CARD_NEXT_STEP = "перескажи карточку абоненту и спроси подтверждение: «да» или «нет»"
@@ -105,7 +105,21 @@ def wrap_mcp_tool(session: Session, name: str) -> FunctionTool:
         _log_tool_call(session, name, _trim_args(args), "ok", started_at)
         if name.startswith("prepare_") and isinstance(result, dict) and result.get("ok"):
             card = cards.create(session, result["action"], result["details"], result["view"])
+            prepare_decision = await pep_of(session).prepare(card)
+            if not prepare_decision.allowed:
+                # Политика не разрешила подготовку: живой карточки нет.
+                cards.settle(session, card, "denied")
+                audit.append(
+                    session.user.sub, name, "denied",
+                    trace_id=session.trace_id, session_id=session.session_id,
+                    args=_trim_args(args), detail=f"policy: {prepare_decision.reason}",
+                )
+                return json.dumps(
+                    {"error": "denied", "reason": prepare_decision.reason},
+                    ensure_ascii=False,
+                )
             return json.dumps(
+
                 {
                     "card_created": True,
                     "card": card.public_view(config.CARD_TTL_SEC),

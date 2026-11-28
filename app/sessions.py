@@ -18,6 +18,7 @@ from app.permissions import Allowlist, allowlist_from_claims
 from core import config, db
 from core.mcpclient import McpPool
 from core.tokens import Tokens
+from app.pep import Pep
 
 
 @dataclass
@@ -33,6 +34,7 @@ class Session:
     trace_id: str = ""                           # сквозной id текущего хода
     planner: object | None = None                # собирается лениво на первом ходе
     pending_card: object | None = None           # живая карточка подтверждения
+    pep: object | None = None    
     session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex[:8]}")
 
     def note(self, tool: str) -> None:
@@ -75,3 +77,17 @@ async def open_session(login: str) -> Session:
 def get(session_id: str) -> Session | None:
     """Сессия по идентификатору или None."""
     return SESSIONS.get(session_id)
+
+def pep_of(session: Session) -> Pep:
+    """Клиент PDP сессии: заводится при первом обращении, дальше отдаётся тот же.
+
+    Её вызывают оркестратор (путь карточки) и smoke-проверки группы 3.
+    guard_state появится на шаге guardrail: Pep держит ссылку на словарь,
+    вердикт поедет в политику как context.input.guard_ok.
+    """
+    if session.pep is None:
+        session.pep = Pep(
+            session.session_id, session.claims,
+            guard_state=getattr(session, "guard_state", None),
+        )
+    return session.pep

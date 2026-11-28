@@ -23,9 +23,13 @@ rejected_by_user, escalated, server_limit (дневной лимит билли�
 приходит кодом daily_limit), error при сбое контура, rejected_by_contract
 при прочих отказах моков.
 
-TODO(права) — права: «да» → PEP: pep.confirm → pep.execute; при Deny —
-  человекочитаемый отказ по reason (session_limit, confirmation_expired,
-  card_not_prepared, pdp_unavailable).
+Права: «да» проходит PEP — pep.confirm (ConfirmCard: окно formerly
+Prepare + TTL по wall clock) → pep.execute (Execute: окно ConfirmCard +
+forbid-лимит сессии); при Deny карточка закрывается denied, абонент
+получает человекочитаемый отказ по reason (session_limit,
+confirmation_expired, card_not_prepared, pdp_unavailable), исход
+denied_by_policy пишется в аудит. Недоступный PDP — fail-closed.
+
 
 TODO(guardrail) — guardrail: input-проверка реплики до всего хода (unsafe →
   отказ, запись в аудит); output-проверка ответа и карточки до показа;
@@ -44,6 +48,7 @@ from app import audit, cards, planner
 from app.editor import build_editor, editor_task
 from app.llm import run_agent
 from app.workers import build_workers
+from app.sessions import pep_of
 from core import config
 
 Emit = Callable[[dict], Awaitable[None]]
@@ -100,6 +105,29 @@ def _audit_pending(session, card, outcome: str, *, before=None, after=None,
         idempotency_key=f"{card.action}:{card.pending_id}", detail=detail,
     )
 
+_POLICY_REFUSALS = {
+    "session_limit": (
+        "За эту сессию уже выполнено две смены тарифа — больше нельзя."
+        " Если нужно ещё, обратитесь к оператору."
+    ),
+    "confirmation_expired": "Время подтверждения истекло — повторите запрос, пожалуйста.",
+    "card_not_prepared": "Эта операция не была подготовлена — повторите запрос, пожалуйста.",
+    "confirmation_missing": "Подтверждение не найдено — повторите запрос, пожалуйста.",
+    "confirmation_mismatch": "Подтверждение не совпадает с подготовленной операцией — повторите запрос.",
+    "no_write_scope": "У вас нет права на изменения — доступен только просмотр данных.",
+    "role_has_no_write": "Вашей роли изменения абонентских данных не разрешены.",
+    "identity_in_args": "Запрос отклонён: идентификатор абонента нельзя передавать в аргументах.",
+    "guard_not_ok": "Запрос не прошёл проверку безопасности — изменение отклонено.",
+    "pdp_unavailable": "Сервис проверки прав недоступен — изменения временно невозможны. Попробуйте позже.",
+}
+
+
+def _policy_refusal(reason: str) -> str:
+    """Человекочитаемый отказ по машинной причине PDP."""
+    return _POLICY_REFUSALS.get(
+        reason, f"Изменение не разрешено политикой безопасности ({reason}).",
+    )
+
 
 def reject_pending(session, card) -> str:
     """Отказ по карточке («нет» текстом или кнопкой): отмена + аудит."""
@@ -110,12 +138,28 @@ def reject_pending(session, card) -> str:
 
 async def execute_pending(session, card) -> str:
     """Исполнить карточку после «да»: подтвердить и вызвать execute_action.
-
+    «Да» сначала проходит PDP: confirm → execute; отказ политики закрывает карточку исходом denied.
     Ключ f"{action}:{pending_id}" — одно «да» — одна операция; повтор
     вернёт duplicate. Карточка закрывается confirmed до вызова: сбой
     контура не должен позволить второе исполнение той же карточки.
     Каждый исход оставляет запись в аудите.
     """
+    pep = pep_of(session)
+    confirm_decision = await pep.confirm(card)
+    if not confirm_decision.allowed:
+        # «Да» не принято политикой: TTL, фантом, нет права — карточка закрыта.
+        cards.settle(session, card, "denied")
+        _audit_pending(session, card, "denied",
+
+                       detail=f"confirm: {confirm_decision.reason}")
+        return _policy_refusal(confirm_decision.reason)
+    execute_decision = await pep.execute(card)
+    if not execute_decision.allowed:
+        # Подтверждение было, но исполнение запрещено (лимит сессии и т.п.).
+        cards.settle(session, card, "denied")
+        _audit_pending(session, card, "denied",
+                       detail=f"execute: {execute_decision.reason}")
+        return _policy_refusal(execute_decision.reason)
     cards.settle(session, card, "confirmed")
     try:
         result = await session.pool.call(

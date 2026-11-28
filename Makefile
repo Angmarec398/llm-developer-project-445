@@ -39,7 +39,7 @@ stand:
 	uvicorn --factory stand:build_app --host 127.0.0.1 --port 8100 --log-level warning
 
 api:
-	uvicorn app.main:app --host 127.0.0.1 --port 8000 --log-level warning
+	uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --log-level warning
 
 actions:
 	uvicorn actions.server:app --host 127.0.0.1 --port 8220 --log-level warning
