@@ -141,8 +141,7 @@ async def card_decision(pending_id: str, request: CardDecisionRequest) -> JSONRe
     if request.answer == "yes":
         text = await orchestrator.execute_pending(session, card)
     elif request.answer == "no":
-        cards.settle(session, card, "rejected")
-        text = "Хорошо, отменяю — изменения не внесены."
+        text = orchestrator.reject_pending(session, card)
     else:
         return JSONResponse(status_code=400, content={"error": "answer: yes|no"})
     return JSONResponse({"text": text})

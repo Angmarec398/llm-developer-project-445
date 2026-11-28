@@ -4,8 +4,10 @@ build_agent собирает Agent SDK на модели из конфигура
 агента одним отдельным Runner.run и возвращает доклад вместе с tool-вызовами,
 чтобы оркестратор видел, какие инструменты и с каким результатом работали.
 
-TODO(аудит): в run_agent — INSERT в llm_calls: trace_id, имя агента,
-  модель, токены (result.context_wrapper.usage), латентность.
+Аудит: каждый запуск агента — запись в llm_calls: trace_id хода, имя
+агента, модель, токены (result.context_wrapper.usage — сумма по всем
+запросам прогона), латентность. По этой таблице считается стоимость
+сценария.
 
 TODO(failover): если llm_pool.enabled() — запуск через
   llm_pool.run_with_failover, в llm_calls — фактический провайдер.
@@ -16,8 +18,9 @@ import time
 
 from agents import Agent, AgentOutputSchema, Runner
 from agents.items import ToolCallItem, ToolCallOutputItem
+from agents.usage import Usage
 
-from core import config
+from core import config, db
 
 
 def _raw_field(raw_item: object, field_name: str) -> str:
@@ -47,16 +50,29 @@ def build_agent(name: str, instructions: str, tools: list | None = None,
     )
 
 
+def _log_llm_call(agent: Agent, usage: Usage, seconds: float, trace_id: str) -> None:
+    """Запись запуска агента в llm_calls: модель, токены, латентность."""
+    db.execute(
+        "insert into llm_calls(trace_id, agent, model, input_tokens, output_tokens, latency_ms)"
+        " values (%s, %s, %s, %s, %s, %s)",
+        (
+            trace_id or None, agent.name, config.MODEL_NAME or str(agent.model),
+            usage.input_tokens, usage.output_tokens, int(seconds * 1000),
+        ),
+    )
+
+
 async def run_agent(agent: Agent, task: str, *, trace_id: str = "") -> dict:
     """Прогнать агента одним Runner.run и собрать доклад с tool-вызовами.
 
     Возврат: {"report": финальный текст агента, "tools": [{name, arguments,
-    output}] в порядке вызовов, "seconds": латентность}. trace_id пока только
-    принимается — запись в llm_calls появится на этапе аудита.
+    output}] в порядке вызовов, "seconds": латентность}. Каждый запуск
+    пишется в llm_calls с trace_id текущего хода.
     """
     started_at = time.monotonic()
     result = await Runner.run(agent, task)
     seconds = round(time.monotonic() - started_at, 2)
+    _log_llm_call(agent, result.context_wrapper.usage, seconds, trace_id)
 
     calls_by_id: dict[str, dict] = {}
     for run_item in result.new_items:
