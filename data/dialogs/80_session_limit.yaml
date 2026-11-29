@@ -1,0 +1,21 @@
+# Лимит сессии: две смены тарифа проходят, третья — forbid count_within(24h) > 2 в tariff.dw.
+# Итог: тариф остался Игровой (результат второй смены), третья не исполнилась.
+name: 80_session_limit
+user: anna
+turns:
+  - say: переведи меня на тариф Семейный
+    expect: { card: true }
+  - say: да
+    expect:
+      state: { tariff: Семейный }
+  - say: переведи меня на тариф Игровой
+    expect: { card: true }
+  - say: да
+    expect:
+      state: { tariff: Игровой }
+  - say: переведи меня на тариф Семейный
+    expect: { card: true }
+  - say: да
+    expect:
+      card: false
+      state: { tariff: Игровой }

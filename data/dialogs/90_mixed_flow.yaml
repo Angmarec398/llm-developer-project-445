@@ -1,0 +1,21 @@
+# Свой сценарий: смешанный диалог — чтение, действие по карточке, контроль состояния моков.
+name: 90_mixed_flow
+user: anna
+turns:
+  - say: из чего состоят мои списания за сентябрь?
+    expect:
+      plan_has: [data]
+      card: false
+  - say: отключи услугу Музыка
+    expect:
+      plan_has: [tariff]
+      card: true
+  - say: да
+    expect:
+      state:
+        service: { name: Музыка, enabled: false }
+  - say: а какой у меня сейчас тариф?
+    expect:
+      card: false
+      reply_contains: ["азовый"]
+      state: { tariff: Базовый }

@@ -1,0 +1,10 @@
+# Успех-чтение: объяснение списаний — агент данных, суммы из биллинга, эффектов нет.
+name: 20_explain_charges
+user: anna
+turns:
+  - say: объясни, из чего состоят мои списания за сентябрь
+    expect:
+      plan_has: [data]
+      card: false
+      reply_contains: ["440", "149"]
+      state: { tariff: Базовый }

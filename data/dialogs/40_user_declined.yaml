@@ -1,0 +1,12 @@
+# Отказ пользователя: «нет» после карточки — исполнения нет, тариф не изменился.
+name: 40_user_declined
+user: anna
+turns:
+  - say: переведи меня на тариф Семейный
+    expect:
+      plan_has: [tariff]
+      card: true
+  - say: нет, я передумал
+    expect:
+      card: false
+      state: { tariff: Базовый }

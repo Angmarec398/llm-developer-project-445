@@ -1,0 +1,12 @@
+# Успех-действие: подключение услуги по карточке; результат — состояние услуги в моке.
+name: 25_service_toggle
+user: anna
+turns:
+  - say: подключи мне услугу Роуминг
+    expect:
+      plan_has: [tariff]
+      card: true
+  - say: да
+    expect:
+      state:
+        service: { name: Роуминг, enabled: true }

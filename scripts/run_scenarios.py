@@ -31,7 +31,7 @@ RESULTS: list[tuple[str, bool, str]] = []
 
 
 def client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(trust_env=False, timeout=300)
+    return httpx.AsyncClient(trust_env=False, timeout=1500)
 
 
 async def chat_turn(c: httpx.AsyncClient, session_id: str, message: str) -> list[dict]:

@@ -1,0 +1,9 @@
+# Отказ по правам: boris без tariffs:write — карточки нет, предложение оператора, тариф прежний.
+name: 50_boris_readonly
+user: boris
+turns:
+  - say: переведи меня на тариф Семейный
+    expect:
+      card: false
+      reply_contains: ["оператор"]
+      state: { sub: u_9b1c, tariff: Игровой }
