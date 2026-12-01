@@ -79,13 +79,24 @@ class Pep:
             self._opened = True
 
     async def _decide(self, path: str, payload: dict) -> Decision:
-        """Запрос решения с fail-closed: недоступный PDP закрывает действия."""
-        try:
-            await self._ensure_open()
-            body = await self._post(path, payload)
-        except Exception:  # noqa: BLE001 — fail-closed: сбой PDP = отказ
-            return Decision(False, "pdp_unavailable")
-        return Decision(body.get("decision") == "Allow", body.get("reason", ""))
+        """Запрос решения с fail-closed: недоступный PDP закрывает действия.
+
+        Сбой при уже открытой сессии — вероятно, PDP перезапустился и
+        забыл её (404 на authorize/confirm): один раз переоткрываем
+        сессию и повторяем запрос. Повторный сбой — честный отказ.
+        """
+        for first_attempt in (True, False):
+            try:
+                await self._ensure_open()
+                body = await self._post(path, payload)
+            except Exception:  # noqa: BLE001 — fail-closed: сбой PDP = отказ
+                if first_attempt and self._opened:
+                    self._opened = False
+                    continue
+                return Decision(False, "pdp_unavailable")
+            return Decision(body.get("decision") == "Allow", body.get("reason", ""))
+        return Decision(False, "pdp_unavailable")
+
 
     async def prepare(self, card) -> Decision:
         """Подготовка карточки: Allow фиксирует её в журнале PDP."""
